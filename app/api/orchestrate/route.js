@@ -483,14 +483,17 @@ export async function POST(request) {
         // Similar requests can contain different source text; reuse would return
         // another user's material instead of the material supplied here.
         const hasSuppliedSource = hasSuppliedSourceBlock(userInput);
-        const cached = queryEmbedding && !hasSuppliedSource
-          ? await getCachedResult(queryEmbedding, targetModel)
-          : null;
         // Older entries can hold a failed judge review or clarification
-        // questions in place of a prompt; regenerate instead of serving them.
-        if (cached && isServableCachedResult(cached, {
-          looksLikeClarification: (text) => looksLikeClarificationRequest(extractPromptBody(text)),
-        })) {
+        // questions in place of a prompt. The lookup skips those and serves
+        // the best remaining match, or misses if there is none.
+        const cached = queryEmbedding && !hasSuppliedSource
+          ? await getCachedResult(queryEmbedding, targetModel, {
+              isServable: (payload) => isServableCachedResult(payload, {
+                looksLikeClarification: (text) => looksLikeClarificationRequest(extractPromptBody(text)),
+              }),
+            })
+          : null;
+        if (cached) {
           send({ type: "cached", ...cached });
           controller.close();
           return;

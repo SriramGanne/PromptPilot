@@ -12,7 +12,7 @@ Most professional users struggle with **Instruction Drift** and **Prompt Ambigui
 * **Agentic Interviewer:** Uses a "Gap Analysis" logic to identify missing variables (Context, Persona, Format) and asks targeted follow-up questions before generating.
 * **Knowledge Vault (RAG):** A curated, versioned collection spanning foundational and current prompt-engineering research — from *Chain-of-Thought* (2022) through automatic prompt optimization (*MIPRO*, *TextGrad*, *GEPA*). Records carry lifecycle state, so superseded or model-dependent techniques are archived with their provenance rather than deleted, and never reach retrieval.
 * **Asymmetric Reasoning:** Powered by **GLM-5.3-Flash**, a 320B-parameter Mixture-of-Experts model (18B active) delivering high-density logic at low latency.
-* **Review details:** Shows the model's reasoning trace, quality scores, and papers it cites for the final prompt.
+* **Review details:** Shows the model's reasoning trace, quality scores, and papers it cites for the final prompt. If the quality review can't run, the panel says "Quality review unavailable" instead of showing empty scores.
 * **Model-Aware Optimization:** Tailors output structure specifically for the target model (ChatGPT, Claude, Gemini, or Grok).
 * **Draft-First Delivery:** The optimized prompt appears as soon as it is drafted — readable and copyable while the quality check runs in the background. A stage stepper shows which step is active and how long it has taken.
 
@@ -25,16 +25,16 @@ Most professional users struggle with **Instruction Drift** and **Prompt Ambigui
 * **Core Logic:** `zai-org/GLM-5.3-Flash` (MoE, 320B total / 18B active parameters, optimized for latency-to-logic efficiency).
 * **Vector Database:** `Supabase (pgvector)` storing 1024-dimension embeddings.
 * **Embedding Model:** OpenAI `text-embedding-3-small` at 1024 dimensions (shared by ingest, curation, and query-time retrieval via `lib/embeddings.mjs`).
-* **Semantic Cache:** `Upstash Redis` — cosine-matched on the raw-intent embedding, so paraphrases of a previous request return instantly.
-* **Evaluator:** OpenAI `gpt-6.1-terra` (override with `JUDGE_MODEL`) as LLM-as-a-judge, on a separate client from the optimizer so the grader never shares weights with the model it grades.
+* **Semantic Cache:** `Upstash Redis` — cosine-matched on the raw-intent embedding, so paraphrases of a previous request return instantly. Results are cached for 24 hours, and only when the judge review completed. Requests with pasted source material are never cached. On lookup, entries that hold a failed review or clarifying questions instead of a prompt are skipped, so the next best match is served.
+* **Evaluator:** OpenAI `gpt-6.1-terra` (override with `JUDGE_MODEL`) as LLM-as-a-judge, on a separate client from the optimizer so the grader never shares weights with the model it grades. The request uses JSON mode and `reasoning_effort: "low"`. If a model rejects either parameter, the judge drops it and retries once (`lib/judgeRequest.mjs`).
 * **Rate Limiting:** `Upstash Ratelimit` — 10 requests/minute and 60/day per IP.
 
 ### Evaluator-Optimizer Design Pattern
 PromptPilot doesn't just "guess." It follows a closed-loop system:
 1.  **Retrieval:** A HyDE-style rewrite supplies the semantic signal. Hybrid retrieval combines cosine similarity with BM25F lexical evidence from the original user intent across the active vault, then supplies qualifying whole records in relevance order within an 8,000-character research-context budget.
-2.  **Gap Analysis:** Scores the intent's clarity and, when it is too vague, asks up to three targeted follow-up questions instead of guessing.
-3.  **Synthesis:** GLM-5.3-Flash generates the "Improved Prompt" (V1), which is streamed to the user as a draft.
-4.  **Audit:** The judge grades V1 on five 0–10 metrics (intent fidelity, technique use, constraint adherence, task success, output quality) plus a 0–100 composite.
+2.  **Gap Analysis:** Scores the intent's clarity and, when it is too vague, asks up to three targeted follow-up questions instead of guessing. Once the user answers or clicks "Skip & Generate", the request carries `skipClarification: true` and synthesis is told clarification is complete: it never asks questions and fills gaps with `[PLACEHOLDER — default: ...]`.
+3.  **Synthesis:** GLM-5.3-Flash generates the "Improved Prompt" (V1), which is shown to the user as a draft. Before that, the output is checked: marker variants are normalised to `### PROMPT START` / `### PROMPT END`, and if the marker is missing or the model wrote questions instead of a prompt, it gets one repair call (`lib/synthesisOutput.mjs`). Only if the repair also fails does the request return `MALFORMED_OUTPUT`.
+4.  **Audit:** The judge grades V1 on five 0–10 metrics (intent fidelity, technique use, constraint adherence, task success, output quality) plus a 0–100 composite. If the judge call fails, the draft is still returned, refinement is skipped, and the result is not cached.
 5.  **Refinement:** If any gated metric falls below its threshold, a single refinement pass produces V2. Any failure falls back to V1 — refinement never fails the request.
 
 ---
@@ -83,6 +83,8 @@ run to run, so these are ranges rather than guarantees.
     SUPABASE_SERVICE_ROLE_KEY=your_key
     UPSTASH_REDIS_REST_URL=your_url
     UPSTASH_REDIS_REST_TOKEN=your_token
+    # Optional. Defaults to gpt-6.1-terra.
+    JUDGE_MODEL=gpt-6.1-terra
     ```
 3.  **Connect the reviewed Vault:**
     Use the existing PromptPilot database with the lifecycle migrations in
@@ -107,9 +109,16 @@ run to run, so these are ranges rather than guarantees.
   (`app/api/orchestrate/route.js`), `SIMILARITY_THRESHOLD` (`lib/semanticCache.js`) and
   `DEFAULT_SIM_THRESHOLD` (`lib/researchCurator.mjs`) before swapping models.
 * **Changing the reasoning model.** `REASONING_MODEL` in `lib/models.mjs` is the single source
-  for gap analysis, synthesis, and refinement.
+  for gap analysis, synthesis, and refinement. The synthesis system prompt lives in
+  `lib/synthesisPrompt.mjs`.
+* **Changing the judge model.** Set `JUDGE_MODEL` in the environment (default in
+  `lib/eval-config.js`) and redeploy. Judge failures are logged as
+  `[judge] evaluation error ... (model <name>, status <code>, code <code>)` in the Vercel
+  function logs. Results with a failed review are never written to the cache, but entries from
+  before a fix can still be in Redis: flush the Upstash cache after deploying, or bump the
+  version suffix of `CACHE_HASH_KEY` in `lib/semanticCache.js`.
 * **Testing:** `npm test` runs evaluation, curation, maintenance and hybrid-retrieval
-  regressions. `npm run build` checks the production build. Read-only live retrieval
+  regressions, plus the synthesis output checks, judge fallback and cache rules. `npm run build` checks the production build. Read-only live retrieval
   probes and the safe curation workflow are documented in [Vault maintenance](docs/vault-maintenance.md).
 
 ---

@@ -655,7 +655,7 @@ function StepIntent({ intentRef, intent, setIntent, targetModel, setTargetModel,
     <form onSubmit={onSubmit} className="p-6 sm:p-8">
       <h2 className="text-lg font-semibold text-text">What are you trying to do?</h2>
       <p className="mt-1 text-sm text-text-muted">
-        Describe your raw intent in plain language — we'll analyse clarity and either ask you
+        Describe your raw intent in plain language — we&apos;ll analyse clarity and either ask you
         to sharpen it or produce a production-ready prompt.
       </p>
 
@@ -758,7 +758,7 @@ function StepClarification({
           </div>
           <h2 className="text-lg font-semibold text-text">Help us sharpen this</h2>
           <p className="mt-1 text-sm text-text-muted">
-            Answer what you can — skip anything you're unsure about and we'll
+            Answer what you can — skip anything you&apos;re unsure about and we&apos;ll
             generate your prompt with the detail you have.
           </p>
         </div>
@@ -1114,13 +1114,16 @@ function StageStepper({ progress, sourceCount = 0, compact = false, hint = null,
   }, [active]);
 
   // After completion, keep the compact row visible briefly, then hide it.
+  // The timer records which run's timeline it hid; a new run gets a new
+  // timeline object, so the row shows again without resetting state here.
   const finished = endedAt != null && !active;
-  const [showFinished, setShowFinished] = useState(true);
+  const [hiddenTimeline, setHiddenTimeline] = useState(null);
   useEffect(() => {
-    if (!finished) { setShowFinished(true); return; }
-    const t = setTimeout(() => setShowFinished(false), 4000);
+    if (!finished) return;
+    const t = setTimeout(() => setHiddenTimeline(timeline), 4000);
     return () => clearTimeout(t);
-  }, [finished, endedAt]);
+  }, [finished, timeline]);
+  const showFinished = !finished || hiddenTimeline !== timeline;
   if (finished && !showFinished) return null;
   if (!active && !finished) return null;
 
@@ -1275,9 +1278,11 @@ function CitedPapersFooter({ sources, pending = false }) {
 }
 
 function CitedPaperList({ sources, pending = false }) {
-  const [expanded, setExpanded] = useState(false);
+  // Expansion belongs to one list of sources: when a new result brings a new
+  // list it starts collapsed again, with no effect needed to reset it.
+  const [expandedFor, setExpandedFor] = useState(null);
+  const expanded = expandedFor === sources;
   const listId = useId();
-  useEffect(() => setExpanded(false), [sources]);
 
   if (pending) {
     return <p className="mt-2.5 text-[12px] text-text-dim">Identifying citations…</p>;
@@ -1319,7 +1324,7 @@ function CitedPaperList({ sources, pending = false }) {
           aria-expanded={expanded}
           aria-controls={listId}
           aria-label={expanded ? "Show fewer cited papers" : `Show all ${sources.length} cited papers`}
-          onClick={() => setExpanded((value) => !value)}
+          onClick={() => setExpandedFor(expanded ? null : sources)}
           className="mt-3 min-h-11 rounded-lg text-[12px] font-medium text-accent-2 underline underline-offset-2 hover:text-accent sm:min-h-0"
         >
           {expanded ? "Show fewer" : "Show all"}
