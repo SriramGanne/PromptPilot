@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { NextResponse, after } from "next/server";
 import OpenAI from "openai";
 import { supabase } from "../../../lib/supabase";
 import { getCachedResult, setCachedResult } from "../../../lib/semanticCache";
@@ -12,6 +12,7 @@ import { retrieveHybridResearch } from "../../../lib/vaultSearch.mjs";
 import { selectResearchWithinBudget } from "../../../lib/researchSelection.mjs";
 import { buildSynthesisSystem } from "../../../lib/synthesisPrompt.mjs";
 import { synthesizeWithRepair, looksLikeClarificationRequest, extractPromptBody } from "../../../lib/synthesisOutput.mjs";
+import { composeFinalScores, rescoreTimeoutMs } from "../../../lib/finalScores.mjs";
 import { shouldCacheResult, isServableCachedResult } from "../../../lib/cachePolicy.mjs";
 import { getCitedSources } from "../../../lib/researchCitations.mjs";
 import { getTechniqueVocabulary, buildRetrievalQuerySystem } from "../../../lib/vaultTaxonomy.mjs";
@@ -414,8 +415,19 @@ export async function POST(request) {
 
   const encoder = new TextEncoder();
 
+  // Work that runs after the response closes (cache write, metrics log).
+  // Without after(), Vercel may freeze the function as soon as the stream
+  // ends, which cut those requests off mid-flight ("fetch failed"). The
+  // stream resolves this promise on every exit path, so after() never waits
+  // on work that was not started.
+  const backgroundTasks = [];
+  let releaseBackground;
+  const backgroundDone = new Promise((resolve) => { releaseBackground = resolve; });
+  after(() => backgroundDone);
+
   const stream = new ReadableStream({
     async start(controller) {
+     try {
       const streamStartedAt = Date.now();
       const send = (obj) => {
         const event = ["stage", "draft", "done", "error"].includes(obj.type)
@@ -635,10 +647,14 @@ export async function POST(request) {
         // evaluatePrompt() never throws: on disabled judge, missing key,
         // provider error, or bad JSON it returns { evaluation_failed: true }.
         send({ type: "stage", key: "evaluating", label: "Checking quality…" });
+        // The judge grades only the prompt between the markers. The
+        // <thinking>, <context_grounding> and <eval_prediction> blocks are
+        // PromptPilot's working notes, not part of what the user copies, and
+        // were being scored as if they were.
         const evaluationResult = await evaluatePrompt({
           userIntent: userInput,
           ragChunks,
-          optimizedPromptV1: v1Output,
+          optimizedPromptV1: extractPromptBody(v1Output),
           targetModel,
         });
 
@@ -672,6 +688,32 @@ export async function POST(request) {
           }
         }
 
+        // ── Stage 5b — Re-score the refined prompt ────────────────────────
+        // The V1 scores describe a prompt the user no longer sees, so the
+        // refined V2 is graded again before `done`. Only when there is time
+        // left inside maxDuration; otherwise the draft scores are returned
+        // and labelled as such (scoresFor: "draft").
+        let refinedEvaluation = null;
+        if (refinementSuccessful) {
+          const timeoutMs = rescoreTimeoutMs(Date.now() - streamStartedAt);
+          if (timeoutMs) {
+            refinedEvaluation = await evaluatePrompt({
+              userIntent: userInput,
+              ragChunks,
+              optimizedPromptV1: extractPromptBody(finalPrompt),
+              targetModel,
+              timeoutMs,
+            });
+          } else {
+            console.warn("[eval-layer] no time left to re-score the refined prompt; returning draft scores.");
+          }
+        }
+        const scores = composeFinalScores({
+          draftEvaluation: evaluationResult,
+          refinedEvaluation,
+          refinementSuccessful,
+        });
+
         // ── Telemetry (Part 6) ────────────────────────────────────────────
         console.log("[eval-layer]", JSON.stringify({
           target_model: targetModel,
@@ -680,10 +722,13 @@ export async function POST(request) {
           refinement_triggered: refinementTriggered,
           refinement_successful: refinementSuccessful,
           refinement_latency_ms: refinementLatencyMs,
+          scores_for: scores.scoresFor,
         }));
 
         // ── Final metrics ─────────────────────────────────────────────────
-        const optimizedTokens = estimateTokens(finalPrompt);
+        // The prompt the user copies, without PromptPilot's working notes.
+        const promptText = extractPromptBody(finalPrompt);
+        const optimizedTokens = estimateTokens(promptText);
         // Prompts usually grow (an 11-token intent becomes a ~600-token prompt),
         // which made this read as e.g. -5155%. Report a reduction only when
         // the prompt actually got shorter; null otherwise.
@@ -693,16 +738,22 @@ export async function POST(request) {
             : null;
         // Lexical faithfulness retained for the existing 0–1 metrics column and
         // dashboard fallback; the judge's scores live in evaluationResult.
-        const faithfulnessScore = computeFaithfulness(ragChunks, finalPrompt);
+        const faithfulnessScore = computeFaithfulness(ragChunks, promptText);
         const citedSources = getCitedSources(finalPrompt, ragSources);
 
         const finalPayload = {
           status: "optimized",
-          // `optimizedPrompt` kept for the client's structured-output parser,
-          // which reads `### PROMPT START`. It now holds the FINAL prompt.
+          // Full structured output (<thinking>, <context_grounding>, the
+          // marked prompt, <eval_prediction>) for the client's parser and the
+          // Review details panel.
           optimizedPrompt: finalPrompt,
-          finalPrompt,
-          evaluationResult,
+          // Just the final prompt: what Copy puts on the clipboard.
+          finalPrompt: promptText,
+          // Scores for the prompt shown. scoresFor says whether they belong
+          // to it ("final") or, if re-scoring was not possible, the draft.
+          evaluationResult: scores.evaluationResult,
+          draftEvaluationResult: scores.draftEvaluationResult,
+          scoresFor: scores.scoresFor,
           refinementTriggered,
           refinementSuccessful,
           faithfulnessScore,
@@ -724,43 +775,35 @@ export async function POST(request) {
         send({ type: "done", ...finalPayload, cacheWritten });
         controller.close();
 
-        // ── Fire-and-forget: cache write + metrics log ────────────────────
+        // ── After the response: cache write + metrics log ─────────────────
+        // Collected in backgroundTasks and kept alive by after() (see top).
         if (cacheWritten) {
-          setCachedResult(queryEmbedding, targetModel, finalPayload).catch((err) =>
-            console.warn("Cache write failed (non-fatal):", err.message)
+          backgroundTasks.push(
+            setCachedResult(queryEmbedding, targetModel, finalPayload).catch((err) =>
+              console.warn("Cache write failed (non-fatal):", err.message)
+            )
           );
         }
 
-        // ── Background: post-refinement re-evaluation + quality metrics log ──
-        // Runs AFTER the response is sent, so the second judge call (only when
-        // a V2 exists) never adds to the user's wait time. Captures the judge's
-        // quality scores BEFORE refinement (V1) and, when refinement produced a
-        // V2, AFTER refinement too.
-        (async () => {
-          let afterEval = null;
-          if (refinementSuccessful) {
-            afterEval = await evaluatePrompt({
-              userIntent: userInput,
-              ragChunks,
-              optimizedPromptV1: finalPrompt, // the refined V2
-              targetModel,
-            });
-          }
-
+        backgroundTasks.push((async () => {
           const scored = (r) => r && r.evaluation_failed === false;
-          const { error: dbErr } = await supabase.from("prompt_metrics").insert({
+          // V1 and V2 scores for the dashboard. V2 comes from the re-score
+          // above; null when there was no refinement or it couldn't be scored.
+          const beforeEval = evaluationResult;
+          const afterEval = refinedEvaluation;
+          const row = {
             target_model: targetModel,
             // Pre-refinement (V1) quality from the judge:
-            intent_fidelity:  scored(evaluationResult) ? evaluationResult.faithfulness_score : null,
-            technique_used:   scored(evaluationResult) ? evaluationResult.context_relevancy_score : null,
-            overall_quality:  scored(evaluationResult) ? evaluationResult.overall_score : null,
-            constraint_adherence: scored(evaluationResult) ? evaluationResult.constraint_adherence_score : null,
-            task_success:         scored(evaluationResult) ? evaluationResult.task_success_score : null,
-            output_quality:       scored(evaluationResult) ? evaluationResult.output_quality_score : null,
-            composite_score:      scored(evaluationResult) ? evaluationResult.composite_score : null,
-            constraint_adherence_reasoning: scored(evaluationResult) ? evaluationResult.constraint_adherence_reasoning : null,
-            task_success_reasoning:         scored(evaluationResult) ? evaluationResult.task_success_reasoning : null,
-            output_quality_reasoning:       scored(evaluationResult) ? evaluationResult.output_quality_reasoning : null,
+            intent_fidelity:  scored(beforeEval) ? beforeEval.faithfulness_score : null,
+            technique_used:   scored(beforeEval) ? beforeEval.context_relevancy_score : null,
+            overall_quality:  scored(beforeEval) ? beforeEval.overall_score : null,
+            constraint_adherence: scored(beforeEval) ? beforeEval.constraint_adherence_score : null,
+            task_success:         scored(beforeEval) ? beforeEval.task_success_score : null,
+            output_quality:       scored(beforeEval) ? beforeEval.output_quality_score : null,
+            composite_score:      scored(beforeEval) ? beforeEval.composite_score : null,
+            constraint_adherence_reasoning: scored(beforeEval) ? beforeEval.constraint_adherence_reasoning : null,
+            task_success_reasoning:         scored(beforeEval) ? beforeEval.task_success_reasoning : null,
+            output_quality_reasoning:       scored(beforeEval) ? beforeEval.output_quality_reasoning : null,
             refinement_triggered: refinementTriggered,
             // Post-refinement (V2) quality — null unless a V2 was produced and
             // successfully re-evaluated:
@@ -772,9 +815,18 @@ export async function POST(request) {
             refined_output_quality:       scored(afterEval) ? afterEval.output_quality_score : null,
             refined_composite_score:      scored(afterEval) ? afterEval.composite_score : null,
             rag_sources_count: ragChunks.length,
-          });
-          if (dbErr) console.error("Supabase log error:", dbErr.message);
-        })().catch((err) => console.warn("Metrics logging failed (non-fatal):", err.message));
+          };
+          // One retry: the remaining failures were transient network errors.
+          for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+              const { error: dbErr } = await supabase.from("prompt_metrics").insert(row);
+              if (!dbErr) return;
+              console.error(`Supabase log error (attempt ${attempt}):`, dbErr.message);
+            } catch (err) {
+              console.warn(`Metrics logging failed (attempt ${attempt}, non-fatal):`, err.message, err.cause?.code ?? "");
+            }
+          }
+        })());
       } catch (err) {
         // Final safety net — anything that escaped the per-stage handlers
         // (e.g. an unexpected throw in the metrics block, a cache/RAG path
@@ -790,6 +842,9 @@ export async function POST(request) {
         });
         controller.close();
       }
+     } finally {
+      releaseBackground(Promise.allSettled(backgroundTasks));
+     }
     },
   });
 
