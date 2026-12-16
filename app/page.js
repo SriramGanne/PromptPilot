@@ -510,7 +510,7 @@ export default function Home() {
           <aside className="space-y-5 lg:sticky lg:top-24 lg:self-start animate-[fadeIn_300ms_ease-out]">
             <CacheStatusCard result={result} />
             <QualityDashboard result={result} />
-            <CitedPapersCard result={result} error={error} />
+            <CitedPapersCard result={result} error={error} isPending={isPending} />
           </aside>
         )}
       </main>
@@ -1455,12 +1455,22 @@ function QualityDashboard({ result }) {
           Quality Dashboard
         </div>
         <div className="text-[11px] font-medium text-text-dim">
-          {judged ? "LLM judge" : "Ragas"}
+          {!result ? "" : result.streaming ? "…" : judged ? "LLM judge" : "Lexical estimate"}
         </div>
       </div>
 
-      {result?.refinementSuccessful && (
-        <p className="mt-3 text-[12px] text-text-muted">Scores for the initial draft (before revision)</p>
+      {!result && (
+        <p className="mt-3 text-[12px] text-text-muted">Scores appear after your first prompt.</p>
+      )}
+      {/* After a refinement the scores are for the revised prompt, unless it
+          couldn't be re-scored in time (scoresFor "draft", or older cached
+          results that predate re-scoring). */}
+      {result?.refinementSuccessful && !result.streaming && (
+        <p className="mt-3 text-[12px] text-text-muted">
+          {result.scoresFor === "final"
+            ? "Scores for the revised prompt"
+            : "Scores for the initial draft (before revision)"}
+        </p>
       )}
 
       {reviewUnavailable && (
@@ -1560,9 +1570,11 @@ function MetricInfo({ tooltip }) {
   );
 }
 
-function CitedPapersCard({ result, error }) {
+function CitedPapersCard({ result, error, isPending }) {
   const sources = Array.isArray(result?.citedSources) ? result.citedSources : EMPTY_CITATIONS;
-  const pending = !error && (!result || Boolean(result.streaming));
+  // Before any request there is nothing to identify yet.
+  const idle = !result && !isPending && !error;
+  const pending = !error && (isPending || Boolean(result?.streaming)) && !result?.citedSources;
   return (
     <div className="rounded-2xl border border-border bg-surface/80 p-5 backdrop-blur-sm">
       <div className="flex items-center justify-between">
@@ -1570,10 +1582,14 @@ function CitedPapersCard({ result, error }) {
           Papers cited for this prompt
         </div>
         <div className="text-[11px] font-medium text-text-dim">
-          {pending ? "…" : sources.length}
+          {idle ? "" : pending ? "…" : sources.length}
         </div>
       </div>
-      <CitedPaperList sources={sources} pending={pending} />
+      {idle ? (
+        <p className="mt-2.5 text-[12px] text-text-dim">Citations appear after your first prompt.</p>
+      ) : (
+        <CitedPaperList sources={sources} pending={pending} />
+      )}
     </div>
   );
 }

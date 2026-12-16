@@ -34,8 +34,8 @@ PromptPilot doesn't just "guess." It follows a closed-loop system:
 1.  **Retrieval:** A HyDE-style rewrite supplies the semantic signal. Hybrid retrieval combines cosine similarity with BM25F lexical evidence from the original user intent across the active vault, then supplies qualifying whole records in relevance order within an 8,000-character research-context budget.
 2.  **Gap Analysis:** Scores the intent's clarity and, when it is too vague, asks up to three targeted follow-up questions instead of guessing. Once the user answers or clicks "Skip & Generate", the request carries `skipClarification: true` and synthesis is told clarification is complete: it never asks questions and fills gaps with `[PLACEHOLDER — default: ...]`.
 3.  **Synthesis:** GLM-5.3-Flash generates the "Improved Prompt" (V1), which is shown to the user as a draft. Before that, the output is checked: marker variants are normalised to `### PROMPT START` / `### PROMPT END`, and if the marker is missing or the model wrote questions instead of a prompt, it gets one repair call (`lib/synthesisOutput.mjs`). Only if the repair also fails does the request return `MALFORMED_OUTPUT`.
-4.  **Audit:** The judge grades V1 on five 0–10 metrics (intent fidelity, technique use, constraint adherence, task success, output quality) plus a 0–100 composite. If the judge call fails, the draft is still returned, refinement is skipped, and the result is not cached.
-5.  **Refinement:** If any gated metric falls below its threshold, a single refinement pass produces V2. Any failure falls back to V1 — refinement never fails the request.
+4.  **Audit:** The judge grades only the prompt text between the markers, not PromptPilot's `<thinking>`, `<context_grounding>` or `<eval_prediction>` notes. It grades V1 on five 0–10 metrics (intent fidelity, technique use, constraint adherence, task success, output quality) plus a 0–100 composite. If the judge call fails, the draft is still returned, refinement is skipped, and the result is not cached.
+5.  **Refinement:** If any gated metric falls below its threshold, a single refinement pass produces V2. Any failure falls back to V1 — refinement never fails the request. V2 is then scored again, so the dashboard shows scores for the prompt the user actually gets. If there isn't enough time left in the 60s function limit, the draft scores are shown and labelled as such. The refinement model sees the draft's citations and keeps the ones still reflected in V2.
 
 ---
 
@@ -117,6 +117,10 @@ run to run, so these are ranges rather than guarantees.
   function logs. Results with a failed review are never written to the cache, but entries from
   before a fix can still be in Redis: flush the Upstash cache after deploying, or bump the
   version suffix of `CACHE_HASH_KEY` in `lib/semanticCache.js`.
+* **API response fields.** `finalPrompt` is the clean prompt (what Copy puts on the clipboard).
+  `optimizedPrompt` is the full structured output, including the reasoning blocks, for the
+  Review details panel. `evaluationResult` scores the prompt shown; `scoresFor` is `"draft"`
+  when a refined prompt couldn't be re-scored.
 * **Testing:** `npm test` runs evaluation, curation, maintenance and hybrid-retrieval
   regressions, plus the synthesis output checks, judge fallback and cache rules. `npm run build` checks the production build. Read-only live retrieval
   probes and the safe curation workflow are documented in [Vault maintenance](docs/vault-maintenance.md).
