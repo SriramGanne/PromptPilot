@@ -26,7 +26,7 @@ Most professional users struggle with **Instruction Drift** and **Prompt Ambigui
 * **Vector Database:** `Supabase (pgvector)` storing 1024-dimension embeddings.
 * **Embedding Model:** OpenAI `text-embedding-3-small` at 1024 dimensions (shared by ingest, curation, and query-time retrieval via `lib/embeddings.mjs`).
 * **Semantic Cache:** `Upstash Redis` — cosine-matched on the raw-intent embedding, so paraphrases of a previous request return instantly.
-* **Evaluator:** OpenAI `gpt-5-mini` as LLM-as-a-judge, on a separate client from the optimizer so the grader never shares weights with the model it grades.
+* **Evaluator:** OpenAI `gpt-6.1-terra` (override with `JUDGE_MODEL`) as LLM-as-a-judge, on a separate client from the optimizer so the grader never shares weights with the model it grades.
 * **Rate Limiting:** `Upstash Ratelimit` — 10 requests/minute and 60/day per IP.
 
 ### Evaluator-Optimizer Design Pattern
@@ -34,7 +34,7 @@ PromptPilot doesn't just "guess." It follows a closed-loop system:
 1.  **Retrieval:** A HyDE-style rewrite supplies the semantic signal. Hybrid retrieval combines cosine similarity with BM25F lexical evidence from the original user intent across the active vault, then supplies qualifying whole records in relevance order within an 8,000-character research-context budget.
 2.  **Gap Analysis:** Scores the intent's clarity and, when it is too vague, asks up to three targeted follow-up questions instead of guessing.
 3.  **Synthesis:** GLM-5.3-Flash generates the "Improved Prompt" (V1), which is streamed to the user as a draft.
-4.  **Audit:** `gpt-5-mini` grades V1 on five 0–10 metrics (intent fidelity, technique use, constraint adherence, task success, output quality) plus a 0–100 composite.
+4.  **Audit:** The judge grades V1 on five 0–10 metrics (intent fidelity, technique use, constraint adherence, task success, output quality) plus a 0–100 composite.
 5.  **Refinement:** If any gated metric falls below its threshold, a single refinement pass produces V2. Any failure falls back to V1 — refinement never fails the request.
 
 ---
