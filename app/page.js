@@ -5,7 +5,7 @@ import Link from "next/link";
 import NavTabs from "./_components/NavTabs";
 import BrandMark from "./_components/BrandMark";
 import { getMetricsForDisplay, resolveOverallPercent } from "../lib/evalMetrics.mjs";
-import { MAX_INPUT_LEN, INPUT_COUNTER_THRESHOLD } from "../lib/limits.mjs";
+import { MIN_INPUT_LEN, MAX_INPUT_LEN, INPUT_COUNTER_THRESHOLD } from "../lib/limits.mjs";
 import { deriveReviewStatus, isCopyStale } from "../lib/reviewStatus.mjs";
 import { EMPTY_STAGE_TIMELINE, getStageElapsedMs, reduceStageTimeline } from "../lib/stageTimeline.mjs";
 
@@ -202,7 +202,7 @@ export default function Home() {
         serverMsg = errBody?.error ?? null;
       } catch { /* not JSON — ignore */ }
       setError(serverMsg || `Request failed (${res.status})`);
-      setResult((prev) => (prev ? { ...prev, streaming: false } : prev));
+      setResult((prev) => (prev ? { ...prev, streaming: false, failed: true } : prev));
       return;
     }
 
@@ -275,8 +275,9 @@ export default function Home() {
         case "error":
           setError(ev.error || "Stream error");
           // Clear `streaming` too, or the result panel keeps shimmering its
-          // loading skeleton forever behind the error banner.
-          setResult((prev) => (prev ? { ...prev, streaming: false } : prev));
+          // loading skeleton forever behind the error banner. `failed` stops
+          // the cache card from reporting a fresh, cached synthesis.
+          setResult((prev) => (prev ? { ...prev, streaming: false, failed: true } : prev));
           recordTimelineEvent(ev);
           break;
       }
@@ -306,7 +307,7 @@ export default function Home() {
       // else is a real network hiccup mid-stream.
       if (err.name !== "AbortError") {
         setError("Stream interrupted. Please try again.");
-        setResult((prev) => (prev ? { ...prev, streaming: false } : prev));
+        setResult((prev) => (prev ? { ...prev, streaming: false, failed: true } : prev));
       }
     } finally {
       // Only clear the ref if it's still ours — callApi() may have already
@@ -317,7 +318,7 @@ export default function Home() {
 
   function handleStep1Submit(e) {
     e.preventDefault();
-    if (!intent.trim()) return;
+    if (intent.trim().length < MIN_INPUT_LEN) return;
     startTransition(() => callApi(intent.trim()));
   }
 
@@ -498,6 +499,7 @@ export default function Home() {
                 onCopy={handleCopy}
                 onStartOver={handleStartOver}
                 powerMode={powerMode}
+                error={error}
               />
             )}
           </div>
@@ -508,7 +510,7 @@ export default function Home() {
           <aside className="space-y-5 lg:sticky lg:top-24 lg:self-start animate-[fadeIn_300ms_ease-out]">
             <CacheStatusCard result={result} />
             <QualityDashboard result={result} />
-            <CitedPapersCard result={result} />
+            <CitedPapersCard result={result} error={error} />
           </aside>
         )}
       </main>
@@ -644,6 +646,10 @@ function Stepper({ currentStep }) {
 
 function StepIntent({ intentRef, intent, setIntent, targetModel, setTargetModel, onSubmit, isPending }) {
   const atLimit = intent.length >= MAX_INPUT_LEN;
+  // Mirrors the server's MIN_INPUT_LEN, which rejected 1-2 character intents
+  // with a 400 the button had let through.
+  const trimmedLen = intent.trim().length;
+  const tooShort = trimmedLen < MIN_INPUT_LEN;
 
   return (
     <form onSubmit={onSubmit} className="p-6 sm:p-8">
@@ -663,7 +669,7 @@ function StepIntent({ intentRef, intent, setIntent, targetModel, setTargetModel,
         // Submit on ⌘/Ctrl+Enter — plain Enter must stay a newline, since
         // intents are routinely multi-line.
         onKeyDown={(e) => {
-          if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && intent.trim() && !isPending) {
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !tooShort && !isPending) {
             e.preventDefault();
             onSubmit(e);
           }
@@ -680,6 +686,9 @@ function StepIntent({ intentRef, intent, setIntent, targetModel, setTargetModel,
           <kbd className="rounded border border-border-2 bg-surface-2 px-1.5 py-0.5 font-sans">↵</kbd>
           {" to continue"}
         </span>
+        {trimmedLen > 0 && tooShort && (
+          <span>Enter at least {MIN_INPUT_LEN} characters.</span>
+        )}
         {/* Counter appears only near the ceiling — see INPUT_COUNTER_THRESHOLD. */}
         {intent.length >= MAX_INPUT_LEN * INPUT_COUNTER_THRESHOLD && (
           <span className={atLimit ? "font-medium text-danger" : ""}>
@@ -709,7 +718,7 @@ function StepIntent({ intentRef, intent, setIntent, targetModel, setTargetModel,
 
         <button
           type="submit"
-          disabled={!intent.trim() || isPending}
+          disabled={tooShort || isPending}
           className="group relative inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-gradient-to-br from-accent to-accent-2 px-6 py-2.5 text-sm font-semibold text-white shadow-[0_8px_24px_-8px_rgba(124,58,237,0.6)] transition hover:shadow-[0_12px_32px_-8px_rgba(124,58,237,0.8)] disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none sm:min-h-0"
         >
           {isPending ? <Spinner /> : null}
@@ -850,6 +859,7 @@ function StepResult({
   onCopy,
   onStartOver,
   powerMode,
+  error,
 }) {
   const streaming = result?.streaming;
   // Thinking has arrived if either thinkingContent or any other reasoning
@@ -942,6 +952,7 @@ function StepResult({
                   sourceCount={result?.ragSources?.length ?? 0}
                   compact
                   hint={checkingQuality ? "you can copy this draft now" : null}
+                  evaluationFailed={result?.evaluationResult?.evaluation_failed === true}
                 />
               )}
               {reviewStatus.state && (
@@ -967,7 +978,8 @@ function StepResult({
           )}
         </div>
 
-        <CitedPapersFooter sources={citedSources} pending={!result || Boolean(result.streaming)} />
+        {/* After an error nothing more is coming, so don't say "Identifying citations…". */}
+        <CitedPapersFooter sources={citedSources} pending={!error && (!result || Boolean(result.streaming))} />
       </div>
     </div>
   );
@@ -1089,9 +1101,9 @@ const STAGE_STEPS = [
 
 const fmtSecs = (ms) => `${Math.max(0, Math.round(ms / 1000))}s`;
 
-function StageStepper({ progress, sourceCount = 0, compact = false, hint = null }) {
+function StageStepper({ progress, sourceCount = 0, compact = false, hint = null, evaluationFailed = false }) {
   const timeline = progress ?? EMPTY_STAGE_TIMELINE;
-  const { stages, active, startedAt, endedAt } = timeline;
+  const { stages, active, startedAt, endedAt, failedKey } = timeline;
 
   // 1Hz tick while a stage is active so the elapsed counter moves.
   const [now, setNow] = useState(() => Date.now());
@@ -1117,12 +1129,18 @@ function StageStepper({ progress, sourceCount = 0, compact = false, hint = null 
     let state = "pending";
     if (st?.end != null) state = "done";
     else if (st && step.key === active) state = "active";
+    // A stage that errored, or a quality check whose judge call failed, must
+    // not end with a checkmark.
+    if (st && (step.key === failedKey || (step.key === "evaluating" && evaluationFailed && st.end != null))) {
+      state = "failed";
+    }
     const elapsed = getStageElapsedMs(timeline, step.key, now);
     const slow = state === "active" && elapsed > step.slowAfterMs;
     let label = step.label;
     if (step.key === "retrieving" && state === "done") {
       label = sourceCount > 0 ? `Found ${sourceCount} best practice${sourceCount === 1 ? "" : "s"}` : "No matching research";
     }
+    if (step.key === "evaluating" && state === "failed") label = "Quality review unavailable";
     return { ...step, state, elapsed, slow, label };
   })
     // The optional refinement step is shown only if it actually started, or
@@ -1136,7 +1154,7 @@ function StageStepper({ progress, sourceCount = 0, compact = false, hint = null 
           <span
             key={r.key}
             className={`inline-flex items-center gap-1.5 ${
-              r.state === "active" ? "font-medium text-accent-2" : r.state === "done" ? "text-text-muted" : "text-text-dim"
+              r.state === "active" ? "font-medium text-accent-2" : r.state === "done" ? "text-text-muted" : r.state === "failed" ? "text-warning" : "text-text-dim"
             }`}
           >
             <StepGlyph state={r.state} />
@@ -1147,7 +1165,7 @@ function StageStepper({ progress, sourceCount = 0, compact = false, hint = null 
             {r.slow && <span className="text-[11px] text-text-dim">· taking longer than usual</span>}
           </span>
         ))}
-        {finished && startedAt != null && (
+        {finished && startedAt != null && !failedKey && (
           <span className="inline-flex items-center gap-1.5 text-success">
             <StepGlyph state="done" />
             <span>Ready in {fmtSecs(endedAt - startedAt)}</span>
@@ -1164,7 +1182,7 @@ function StageStepper({ progress, sourceCount = 0, compact = false, hint = null 
         <li
           key={r.key}
           className={`flex items-center gap-2.5 text-[12px] ${
-            r.state === "active" ? "font-medium text-accent-2" : r.state === "done" ? "text-text-muted" : "text-text-dim"
+            r.state === "active" ? "font-medium text-accent-2" : r.state === "done" ? "text-text-muted" : r.state === "failed" ? "text-warning" : "text-text-dim"
           }`}
         >
           <StepGlyph state={r.state} />
@@ -1197,6 +1215,14 @@ function StepGlyph({ state }) {
     return (
       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" className="shrink-0 text-success" aria-hidden="true">
         <polyline points="20 6 9 17 4 12" />
+      </svg>
+    );
+  }
+  if (state === "failed") {
+    return (
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" className="shrink-0 text-warning" aria-hidden="true">
+        <line x1="18" y1="6" x2="6" y2="18" />
+        <line x1="6" y1="6" x2="18" y2="18" />
       </svg>
     );
   }
@@ -1325,7 +1351,12 @@ function CacheStatusCard({ result }) {
   // outcome isn't known yet — don't flash "Miss" prematurely.
   const working = result?.streaming === true;
   const hit = result?.cacheHit === true;
-  const miss = Boolean(result) && !hit && !working;
+  // A run that errored produced nothing to cache.
+  const failed = result?.failed === true && !hit;
+  const miss = Boolean(result) && !hit && !working && !failed;
+  // The server reports whether it stored the result (it skips failed judge
+  // reviews and pasted source material). Older payloads lack the flag.
+  const stored = result?.cacheWritten !== false;
   const idle = !result;
   return (
     <div className="rounded-2xl border border-border bg-surface/80 p-5 backdrop-blur-sm">
@@ -1342,14 +1373,16 @@ function CacheStatusCard({ result }) {
               : "bg-border-2/40 text-text-dim"
           }`}
         >
-          {working ? "···" : idle ? "Idle" : hit ? "Hit" : "Miss"}
+          {working ? "···" : idle ? "Idle" : hit ? "Hit" : failed ? "—" : "Miss"}
         </div>
       </div>
 
       <div className="mt-3 text-[13px] text-text-muted">
         {working && "Checking cache & synthesising…"}
         {!working && idle && "Awaiting first query…"}
-        {miss && "Fresh synthesis. Cached for 24 h for similar prompts."}
+        {failed && "Run didn't finish. Nothing was cached."}
+        {miss && stored && "Fresh synthesis. Cached for 24 h for similar prompts."}
+        {miss && !stored && "Fresh synthesis. Not cached."}
         {hit && (
           <>
             Served from cache at{" "}
@@ -1365,7 +1398,7 @@ function CacheStatusCard({ result }) {
 }
 
 function QualityDashboard({ result }) {
-  // Prefer the GPT-5-mini judge scores (evaluationResult) when present. The
+  // Prefer the judge scores (evaluationResult) when present. The
   // judge grades every metric on 0–10 and `overall` on 0–100. When the judge was
   // disabled or failed, fall back to the legacy lexical faithfulness + mean-cosine
   // relevancy so the dashboard still renders meaningfully (and stays back-compatible
@@ -1375,6 +1408,7 @@ function QualityDashboard({ result }) {
       ? result.evaluationResult
       : null;
   const judged = Boolean(evalResult);
+  const reviewUnavailable = result?.evaluationResult?.evaluation_failed === true;
 
   const cosineRelevancy = useMemo(() => {
     if (!result?.ragSources?.length) return null;
@@ -1416,7 +1450,7 @@ function QualityDashboard({ result }) {
           Quality Dashboard
         </div>
         <div className="text-[11px] font-medium text-text-dim">
-          {judged ? "GPT-5-mini judge" : "Ragas"}
+          {judged ? "LLM judge" : "Ragas"}
         </div>
       </div>
 
@@ -1424,10 +1458,20 @@ function QualityDashboard({ result }) {
         <p className="mt-3 text-[12px] text-text-muted">Scores for the initial draft (before revision)</p>
       )}
 
+      {reviewUnavailable && (
+        <p className="mt-3 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-[12px] text-warning" role="status">
+          Quality review unavailable. Scores below are lexical estimates only.
+        </p>
+      )}
+
       <div className="mt-4 space-y-3">
-        {metrics.map((m) => (
-          <MetricCard key={m.key} metric={m} />
-        ))}
+        {/* With the review unavailable, show only the fallback estimates
+            rather than a column of blank "—" scores. */}
+        {metrics
+          .filter((m) => !reviewUnavailable || m.score != null)
+          .map((m) => (
+            <MetricCard key={m.key} metric={m} />
+          ))}
 
         <div className="mt-3 flex items-center justify-between rounded-lg border border-border-2/60 bg-surface-2/60 px-3 py-2.5">
           <span className="text-[12px] font-semibold text-text-muted">Overall</span>
@@ -1511,9 +1555,9 @@ function MetricInfo({ tooltip }) {
   );
 }
 
-function CitedPapersCard({ result }) {
+function CitedPapersCard({ result, error }) {
   const sources = Array.isArray(result?.citedSources) ? result.citedSources : EMPTY_CITATIONS;
-  const pending = !result || Boolean(result.streaming);
+  const pending = !error && (!result || Boolean(result.streaming));
   return (
     <div className="rounded-2xl border border-border bg-surface/80 p-5 backdrop-blur-sm">
       <div className="flex items-center justify-between">
