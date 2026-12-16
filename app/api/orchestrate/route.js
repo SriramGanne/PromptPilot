@@ -713,6 +713,16 @@ export async function POST(request) {
           refinedEvaluation,
           refinementSuccessful,
         });
+        // The revision scored lower than the draft: ship the draft instead.
+        const refinementReverted = scores.refinementReverted;
+        if (refinementReverted) {
+          console.warn("[eval-layer] refined prompt scored lower than the draft; keeping the draft.", JSON.stringify({
+            draft: evaluationResult.composite_score ?? evaluationResult.overall_score,
+            refined: refinedEvaluation.composite_score ?? refinedEvaluation.overall_score,
+          }));
+          finalPrompt = v1Output;
+          refinementSuccessful = false;
+        }
 
         // ── Telemetry (Part 6) ────────────────────────────────────────────
         console.log("[eval-layer]", JSON.stringify({
@@ -721,6 +731,7 @@ export async function POST(request) {
           judge_latency_ms: evaluationResult.latencyMs ?? null,
           refinement_triggered: refinementTriggered,
           refinement_successful: refinementSuccessful,
+          refinement_reverted: refinementReverted,
           refinement_latency_ms: refinementLatencyMs,
           scores_for: scores.scoresFor,
         }));
@@ -756,6 +767,11 @@ export async function POST(request) {
           scoresFor: scores.scoresFor,
           refinementTriggered,
           refinementSuccessful,
+          // true when a revision was made but scored lower, so the draft is shown.
+          refinementReverted,
+          // The revision's scores when it was kept or rejected on score; null
+          // when there was none or it couldn't be scored.
+          refinedEvaluationResult: scores.refinedEvaluationResult,
           faithfulnessScore,
           ragSources,
           citedSources,
