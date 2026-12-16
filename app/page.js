@@ -1402,6 +1402,12 @@ function CacheStatusCard({ result }) {
   );
 }
 
+// "62%" for a review's headline score, used where a rejected revision is named.
+function formatHeadline(evaluation) {
+  const pct = resolveOverallPercent(evaluation ?? null);
+  return pct != null ? `${Math.round(pct)}%` : "lower";
+}
+
 function QualityDashboard({ result }) {
   // Prefer the judge scores (evaluationResult) when present. The
   // judge grades every metric on 0–10 and `overall` on 0–100. When the judge was
@@ -1500,7 +1506,11 @@ function QualityDashboard({ result }) {
           <div className="flex items-center justify-between rounded-lg border border-border-2/60 bg-surface-2/40 px-3 py-2 text-[12px]">
             <span className="font-medium text-text-muted">Refinement</span>
             <span className={result.refinementSuccessful ? "text-success" : "text-text-dim"}>
-              {result.refinementSuccessful ? "✓ Applied (V2)" : "Fell back to V1"}
+              {result.refinementSuccessful
+                ? "✓ Applied (V2)"
+                : result.refinementReverted
+                ? `Kept draft (revision scored ${formatHeadline(result.refinedEvaluationResult)})`
+                : "Fell back to V1"}
             </span>
           </div>
         )}
