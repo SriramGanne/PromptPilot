@@ -1,7 +1,9 @@
 # PromptPilot 🚀
 **Bridging the Gap Between Raw Intent and Production-Ready Prompts.**
 
-PromptPilot is an advanced, research-grounded Prompt Engineering Agent designed for non-technical professionals. It eliminates the "trial-and-error" loop of working with LLMs by using an agentic reasoning workflow to transform vague thoughts into structured, high-performance instructions.
+PromptPilot is AI middleware that turns a rough request into a structured prompt for ChatGPT, Claude, Gemini or Grok. It asks clarifying questions when the request is vague, grounds the draft in prompt-engineering research, and has a separate LLM judge check the quality before the final version is returned. It is designed for non-technical professionals.
+
+**[Try the live app](https://promptbuddy-two.vercel.app)** · Built solo by [Sriram Ganne](https://www.linkedin.com/in/sriramganne), a product manager, with Claude and Codex · Tested with 50+ early users
 
 ---
 
@@ -15,6 +17,21 @@ Most professional users struggle with **Instruction Drift** and **Prompt Ambigui
 * **Review details:** Shows the model's reasoning trace, quality scores, and papers it cites for the final prompt. If the quality review can't run, the panel says "Quality review unavailable" instead of showing empty scores.
 * **Model-Aware Optimization:** Tailors output structure specifically for the target model (ChatGPT, Claude, Gemini, or Grok).
 * **Draft-First Delivery:** The optimized prompt appears as soon as it is drafted — readable and copyable while the quality check runs in the background. A stage stepper shows which step is active and how long it has taken.
+
+---
+
+## 🧭 Product Decisions
+The AI choices here were made as product trade-offs: what the user gets, what it costs, and what happens when the model is wrong.
+
+| Decision | Why |
+| --- | --- |
+| **RAG instead of fine-tuning** | New research can be added, or an outdated technique retired, without retraining a model. |
+| **Ask before generating** | When a request is too vague, up to three short questions cost less than a wrong answer. Users can always skip them. |
+| **A separate judge model** | The model that writes the prompt does not grade it. |
+| **Keep the better version** | A revision that scores lower than the draft is thrown away, and the UI says so. |
+| **Show the draft first** | The user can read and copy the draft while the quality check runs. |
+| **Semantic caching** | A similar request within 24 hours is answered from the cache in about 3 seconds, without a full paid run. |
+| **Be honest about limits** | If the quality review fails, the UI says it is unavailable instead of showing made-up scores. |
 
 ---
 
@@ -128,12 +145,14 @@ run to run, so these are ranges rather than guarantees.
 ---
 
 ## 🗺️ Roadmap
+* **[ ] Multilingual Support:** Requested by early users.
+* **[ ] File-to-Prompt:** Start from a document instead of typed intent. Requested by early users.
 * **[ ] Multimodal Intent:** Support for image-to-prompt (Visual Prompt Engineering).
 * **[ ] Team Workspaces:** Collaborative Knowledge Vaults for enterprise teams.
-* **[ ] Live Eval Dashboard:** Public-facing metrics on prompt "Win Rates" using Sonnet 4.6 auditing.
+* **[ ] Live Eval Dashboard:** Public-facing metrics from the LLM-as-a-judge reviews.
 
 ## 📄 License
-Distributed under the MIT License. See `LICENSE` for more information.
+Distributed under the MIT License.
 
 ---
-**Developed by Sriram Ganne** *Senior AI Product Management Portfolio Project*
+**Developed by [Sriram Ganne](https://www.linkedin.com/in/sriramganne)**
